@@ -1,13 +1,48 @@
 #!/bin/bash
 #
 # creer_comptes.sh — Création automatique des comptes étudiants
-# Version finale : comptes, mots de passe, journal, identifiants, simulation, bilan
+# Version finale + bonus : option -h et validation des logins
 #
-# Usage : sudo ./creer_comptes.sh [-n] <fichier.csv>
+# Usage : sudo ./creer_comptes.sh [-n] [-h] <fichier.csv>
 #   -n : mode simulation (affiche ce qui serait fait, sans rien modifier)
+#   -h : affiche cette aide et quitte
 #
 
 set -euo pipefail
+
+# ============================================================
+# Fonction d'aide
+# ============================================================
+usage() {
+    cat <<'EOF'
+Usage : creer_comptes.sh [-n] [-h] <fichier.csv>
+
+Crée les comptes étudiants à partir d'un fichier CSV (séparateur ;).
+
+Options :
+  -n    Mode simulation : affiche ce qui serait fait, sans rien modifier.
+  -h    Affiche cette aide et quitte.
+
+Format du CSV attendu (avec ligne d'en-tête) :
+  login;nom;prenom;groupe
+  salaoui;Alaoui;Sara;gi1
+
+Règles de validation des logins :
+  - lettres minuscules et chiffres uniquement
+  - longueur entre 3 et 16 caractères
+
+Fichiers produits :
+  - Journal : /var/log/creer_comptes.log
+  - Identifiants initiaux : /root/identifiants_initiaux.csv (lisible par root uniquement)
+  - Répertoires de groupe : /srv/groupes/<groupe> (droits 2770, SGID)
+
+Codes de sortie :
+  0  Succès
+  1  Le script n'est pas lancé en root
+  2  Argument manquant ou fichier CSV invalide/illisible
+EOF
+    exit 0
+}
 
 # ============================================================
 # 1. Vérifications d'exécution
@@ -17,15 +52,18 @@ if [[ $EUID -ne 0 ]]; then
     exit 1
 fi
 
-# Option -n (simulation)
+# Analyse des options
 simulation=0
-if [[ "${1:-}" == "-n" ]]; then
-    simulation=1
-    shift
-fi
+while [[ "${1:-}" == -* ]]; do
+    case "$1" in
+        -n) simulation=1; shift ;;
+        -h|--help) usage ;;
+        *) echo "Option inconnue : $1" >&2; usage ;;
+    esac
+done
 
 if [[ $# -ne 1 ]]; then
-    echo "Usage : $0 [-n] <fichier.csv>" >&2
+    echo "Usage : $0 [-n] [-h] <fichier.csv>" >&2
     exit 2
 fi
 
@@ -48,17 +86,14 @@ journal="/var/log/creer_comptes.log"
 identifiants="/root/identifiants_initiaux.csv"
 groupes_dir="/srv/groupes"
 
-# Journal : créer le fichier s'il n'existe pas
 touch "$journal"
 
-# Fonction de journalisation horodatée
 log() {
     echo "$(date '+%Y-%m-%d %H:%M:%S') | $*" >> "$journal"
 }
 
 log "===== Début du script (simulation=$simulation) ====="
 
-# Identifiants : créer avec droits root uniquement (600)
 if [[ $simulation -eq 0 ]]; then
     (
         umask 077
@@ -80,16 +115,16 @@ nb_erreurs=0
 # ============================================================
 while IFS=';' read -r login nom prenom groupe || [[ -n "$login" ]]; do
 
-    # Sauter l'en-tête (première ligne)
+    # Sauter l'en-tête
     if [[ "$login" == "login" ]]; then
         continue
     fi
 
-    # Nettoyage du \r éventuel (fichier venant de Windows)
-    groupe="${groupe%$'\r'}"
+    # Nettoyage des \r éventuels (CSV Windows)
+    login="${login%$'\r'}"
     nom="${nom%$'\r'}"
     prenom="${prenom%$'\r'}"
-    login="${login%$'\r'}"
+    groupe="${groupe%$'\r'}"
 
     # Ignorer les lignes vides
     if [[ -z "$login" ]]; then
@@ -97,6 +132,14 @@ while IFS=';' read -r login nom prenom groupe || [[ -n "$login" ]]; do
     fi
 
     echo "--- Étudiant : $login ($prenom $nom) - groupe $groupe ---"
+
+    # --- Validation du format du login (BONUS) ---
+    if [[ ! "$login" =~ ^[a-z0-9]{3,16}$ ]]; then
+        echo "  ERREUR : login invalide '$login' (attendu : minuscules et chiffres, 3 à 16 caractères)." >&2
+        log "Compte $login : login invalide, ignoré"
+        nb_erreurs=$((nb_erreurs + 1))
+        continue
+    fi
 
     # --- Groupe ---
     if getent group "$groupe" >/dev/null; then
@@ -145,18 +188,12 @@ while IFS=';' read -r login nom prenom groupe || [[ -n "$login" ]]; do
             echo "  Compte '$login' créé."
             log "Compte $login : créé (groupe $groupe)"
 
-            # Mot de passe aléatoire
             mdp="$(openssl rand -base64 12)"
             echo "$login:$mdp" | chpasswd
             echo "$login;$mdp" >> "$identifiants"
 
-            # Forcer le changement à la première connexion
             chage -d 0 "$login"
-
-            # Droits du home à 700
             chmod 700 "/home/$login"
-
-            # umask 002 dans le profil pour que le groupe puisse modifier
             echo "umask 002" >> "/home/$login/.bashrc"
 
             nb_crees=$((nb_crees + 1))
